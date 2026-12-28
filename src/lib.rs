@@ -1,3 +1,5 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+
 #[macro_use]
 mod macro_rules;
 mod hashbrown;
@@ -82,6 +84,7 @@ mod _core {
     use crate::pyclasses::vttlcache::PyVTTLCacheKeys;
     #[pymodule_export]
     use crate::pyclasses::vttlcache::PyVTTLCacheValues;
+
     #[pymodule_export]
     #[allow(non_upper_case_globals)]
     const __version__: &str = env!("CARGO_PKG_VERSION");
