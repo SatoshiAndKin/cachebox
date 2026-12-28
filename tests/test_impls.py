@@ -1170,6 +1170,18 @@ class TestTTLCache(
         )
 
 
+def _assert_initial_entries_swept(obj: cachebox.TTLCache | cachebox.VTTLCache):
+    try:
+        # __len__ does not expire entries; only the background sweep can clear them.
+        assert len(obj) == 3
+        deadline = time.monotonic() + 5
+        while len(obj) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(obj) == 0
+    finally:
+        obj.stop_sweeper()
+
+
 class TestTTLCachePolicy(mixins.SweepIntervalMixin):
     def create_cache(
         self,
@@ -1705,15 +1717,7 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
     def test_sweep_interval(self):
         # Expire before the first sweep, rather than at the same clock boundary.
         obj = cachebox.TTLCache(10, 1, {1: 1, 2: 2, 3: 3}, sweep_interval=3)
-        try:
-            # __len__ does not expire entries; only the background sweep can clear them.
-            assert len(obj) == 3
-            deadline = time.monotonic() + 5
-            while len(obj) and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert len(obj) == 0
-        finally:
-            obj.stop_sweeper()
+        _assert_initial_entries_swept(obj)
 
 
 class TestVTTLCache(
@@ -2161,12 +2165,9 @@ class TestVTTLCachePolicy(mixins.SweepIntervalMixin):
             assert isinstance(ttl, float)
 
     def test_sweep_interval(self):
-        obj = cachebox.VTTLCache(10, {1: 1, 2: 2, 3: 3}, 3, sweep_interval=3)
-
-        # __len__ doesn't call expire itself
-        assert len(obj) == 3
-        time.sleep(3.5)
-        assert len(obj) == 0
+        # Expire before the first sweep, rather than at the same clock boundary.
+        obj = cachebox.VTTLCache(10, {1: 1, 2: 2, 3: 3}, 1, sweep_interval=3)
+        _assert_initial_entries_swept(obj)
 
 
 def test_onceinit_doesnt_panic(cache_cls: type[cachebox.BaseCacheImpl]):
