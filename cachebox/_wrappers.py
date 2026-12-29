@@ -1,8 +1,13 @@
 import inspect
+import threading
 import typing
 from collections import namedtuple
 from collections.abc import Callable, Hashable
-from contextlib import AbstractAsyncContextManager, AbstractContextManager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    contextmanager,
+)
 
 from cachebox._core import BaseCacheImpl, Cache
 
@@ -12,40 +17,40 @@ _Callback: typing.TypeAlias = Callable[
 ]
 
 
-class _Lock:
-    __slots__ = ("_lock", "waiters")
-
-    def __init__(self, lock: AbstractContextManager) -> None:
-        self._lock = lock
-        self.waiters = 0
-
-    def __enter__(self) -> None:
-        self.waiters += 1
-        try:
-            self._lock.__enter__()
-        finally:
-            self.waiters -= 1
-
-    def __exit__(self, *_) -> None:
-        self._lock.__exit__(*_)
+_LockType = typing.TypeVar("_LockType")
 
 
-class _AsyncLock:
-    __slots__ = ("_lock", "waiters")
+class _LockState(typing.Generic[_LockType]):
+    __slots__ = ("callers", "error", "lock")
 
-    def __init__(self, lock: AbstractAsyncContextManager) -> None:
-        self._lock = lock
-        self.waiters = 0
+    def __init__(self, lock: _LockType) -> None:
+        self.lock = lock
+        self.callers = 0
+        self.error: Exception | None = None
 
-    async def __aenter__(self) -> None:
-        self.waiters += 1
-        try:
-            await self._lock.__aenter__()
-        finally:
-            self.waiters -= 1
 
-    async def __aexit__(self, *_) -> None:
-        await self._lock.__aexit__(*_)
+@contextmanager
+def _claim_lock(
+    locks: Cache[Hashable, _LockState[_LockType]],
+    guard: AbstractContextManager,
+    key: Hashable,
+    create_lock: Callable[[], _LockType],
+) -> typing.Iterator[_LockState[_LockType]]:
+    # Register the caller before it tries to acquire the per-key lock.
+    with guard:
+        state = locks.setdefault_with(key, lambda: _LockState(create_lock()))
+        state.callers += 1
+
+    try:
+        yield state
+    finally:
+        with guard:
+            state.callers -= 1
+            if state.callers == 0:
+                # A clear may have replaced this lock while a caller waited.
+                if locks.get(key) is state:
+                    locks.pop(key, None)
+                state.error = None
 
 
 CacheInfo = namedtuple(
@@ -225,8 +230,8 @@ def _cached_wrapper(
     hits = 0
     misses = 0
 
-    locks: Cache[Hashable, _Lock] = Cache(0)
-    pending_errors: dict[Hashable, BaseException] = {}
+    locks: Cache[Hashable, _LockState[AbstractContextManager]] = Cache(0)
+    guard = threading.RLock()
 
     def _wrapped(*args, **kwds):
         nonlocal hits, misses
@@ -251,22 +256,10 @@ def _cached_wrapper(
         except KeyError:
             pass
 
-        lock = locks.setdefault_with(key, lambda: _Lock(lock_type()))
+        with _claim_lock(locks, guard, key, lock_type) as state, state.lock:
+            if state.error is not None:
+                raise state.error
 
-        # Acquire the per-key lock so that only one task computes the value
-        # while the rest wait.
-        with lock:
-            # Re-raise any exception stored by a previous owner so that all
-            # waiters fail with the same error.
-            err = pending_errors.get(key)
-            if err is not None:
-                if lock.waiters == 0:
-                    del pending_errors[key]
-
-                raise err
-
-            # Re-check the cache; a previous waiter may have already populated
-            # it while we were waiting for the lock.
             try:
                 result = _cache[key]
                 hits += 1
@@ -274,19 +267,13 @@ def _cached_wrapper(
             except KeyError:
                 try:
                     result = func(*args, **kwds)
-                except BaseException as exc:
-                    if lock.waiters > 0:
-                        pending_errors[key] = exc
-
+                except Exception as exc:
+                    state.error = exc
                     raise
                 else:
                     _cache[key] = result
                     misses += 1
                     event = EVENT_MISS
-
-            finally:
-                if lock.waiters == 0:
-                    locks.pop(key, None)
 
         if callback is not None:
             callback(event, key, result)
@@ -301,8 +288,8 @@ def _cached_wrapper(
             nonlocal hits, misses
             cache.clear(reuse=clear_reuse)  # type: ignore[union-attr]
             hits = misses = 0
-            locks.clear()
-            pending_errors.clear()
+            with guard:
+                locks.clear()
 
         _wrapped.cache_clear = cache_clear  # type: ignore[attr-defined]
 
@@ -329,8 +316,8 @@ def _async_cached_wrapper(
     hits = 0
     misses = 0
 
-    locks: Cache[typing.Hashable, _AsyncLock] = Cache(0)
-    pending_errors: dict[typing.Hashable, BaseException] = {}
+    locks: Cache[Hashable, _LockState[AbstractAsyncContextManager]] = Cache(0)
+    guard = threading.RLock()
 
     async def _wrapped(*args, **kwds):
         nonlocal hits, misses
@@ -352,34 +339,25 @@ def _async_cached_wrapper(
         except KeyError:
             pass
 
-        lock = locks.setdefault_with(key, lambda: _AsyncLock(lock_type()))
+        with _claim_lock(locks, guard, key, lock_type) as state:
+            async with state.lock:
+                if state.error is not None:
+                    raise state.error
 
-        async with lock:
-            err = pending_errors.get(key)
-            if err is not None:
-                if lock.waiters == 0:
-                    del pending_errors[key]
-
-                raise err
-
-            try:
-                result = _cache[key]
-                hits += 1
-                event = EVENT_HIT
-            except KeyError:
                 try:
-                    result = await func(*args, **kwds)
-                except BaseException as exc:
-                    if lock.waiters > 0:
-                        pending_errors[key] = exc
-                    raise
-                else:
-                    _cache[key] = result
-                    misses += 1
-                    event = EVENT_MISS
-            finally:
-                if lock.waiters == 0:
-                    locks.pop(key, None)
+                    result = _cache[key]
+                    hits += 1
+                    event = EVENT_HIT
+                except KeyError:
+                    try:
+                        result = await func(*args, **kwds)
+                    except Exception as exc:
+                        state.error = exc
+                        raise
+                    else:
+                        _cache[key] = result
+                        misses += 1
+                        event = EVENT_MISS
 
         await _call_async_callback(callback, event, key, result)
 
@@ -393,8 +371,8 @@ def _async_cached_wrapper(
             nonlocal hits, misses
             cache.clear(reuse=clear_reuse)  # type: ignore[union-attr]
             hits = misses = 0
-            locks.clear()
-            pending_errors.clear()
+            with guard:
+                locks.clear()
 
         _wrapped.cache_clear = cache_clear  # type: ignore[attr-defined]
 
