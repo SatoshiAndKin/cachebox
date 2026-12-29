@@ -6,12 +6,16 @@ multi-ecosystem-groups:
     open-pull-requests-limit: 1
     target-branch: main
 updates:
-  - package-ecosystem: "github-actions" # zizmor: ignore[dependabot-cooldown]
+  - package-ecosystem: "github-actions"
+    cooldown:
+      default-days: 3
     directory: "/"
     patterns:
       - '*'
     multi-ecosystem-group: weekly-dependencies
-  - package-ecosystem: "cargo" # zizmor: ignore[dependabot-cooldown]
+  - package-ecosystem: "cargo"
+    cooldown:
+      default-days: 3
     directory: "/"
     patterns:
       - '*'
