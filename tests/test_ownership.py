@@ -9,6 +9,12 @@ import pytest
 from cachebox import LRUCache, cached
 
 
+def collect():
+    # PyPy releases objects held by native extensions over multiple cycles.
+    for _ in range(4):
+        gc.collect()
+
+
 class Key:
     def __init__(self, number):
         self.number = number
@@ -35,6 +41,7 @@ def test_sync_eviction_releases_keys_and_keeps_cached_values():
         del key
     assert calls == 128
     assert len(cache) == 4
+    collect()
     assert [ref().number for ref in refs if ref() is not None] == [
         124,
         125,
@@ -65,6 +72,7 @@ async def test_async_eviction_releases_keys_and_keeps_cached_values():
         del key
     assert calls == 128
     assert len(cache) == 4
+    collect()
     assert [ref().number for ref in refs if ref() is not None] == [
         124,
         125,
@@ -91,7 +99,7 @@ def test_sync_failed_call_releases_key_and_can_retry():
         return ref
 
     ref = failed()
-    gc.collect()
+    collect()
     assert calls == 2
     assert ref() is None
 
@@ -115,7 +123,7 @@ async def test_async_failed_call_releases_key_and_can_retry():
         return ref
 
     ref = await failed()
-    gc.collect()
+    collect()
     assert calls == 2
     assert ref() is None
 
@@ -161,7 +169,7 @@ async def test_cancelled_waiter_releases_state_after_owner_finishes(fail):
     if not fail:
         assert await value(Key(43)) == 43
     await asyncio.sleep(0)
-    gc.collect()
+    collect()
     assert ref() is None
 
 
@@ -194,8 +202,10 @@ async def test_shared_failure_releases_key_after_all_waiters_report():
         return ref
 
     ref = await requests()
-    await asyncio.sleep(0)
-    gc.collect()
+    # Let the event loop release completed tasks and their tracebacks.
+    for _ in range(2):
+        await asyncio.sleep(0)
+        collect()
     assert calls == 1
     assert ref() is None
 
@@ -256,6 +266,7 @@ def test_threaded_callers_share_results_and_release_evicted_keys():
             assert len({id(result) for result in results}) == 8
             del key
     assert calls == 32
+    collect()
     assert [ref().number for ref in refs if ref() is not None] == [
         28,
         29,
