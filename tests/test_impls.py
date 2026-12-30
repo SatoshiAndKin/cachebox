@@ -1,8 +1,11 @@
+import collections
+import pickle
 import subprocess
 import sys
+import sysconfig
 import time
 import typing
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -34,7 +37,9 @@ class TestCache(
         capacity: int = 0,
         getsizeof: typing.Any = None,
     ) -> cachebox.BaseCacheImpl:
-        return cachebox.Cache(maxsize, iterable, capacity=capacity, getsizeof=getsizeof)
+        return cachebox.Cache(
+            maxsize, iterable, capacity=capacity, getsizeof=getsizeof
+        )
 
     def test_popitem_overflow_error(self):
         cache = self.create_cache()
@@ -225,7 +230,9 @@ class TestFIFOCachePolicy(mixins.BaseMixin):
 
     def test_first_with_positive_n_browses_in_insertion_order(self):
         """first(n) must walk forward through insertion order."""
-        cache = self.create_cache(4, [(10, "a"), (20, "b"), (30, "c"), (40, "d")])
+        cache = self.create_cache(
+            4, [(10, "a"), (20, "b"), (30, "c"), (40, "d")]
+        )
         assert cache.first(0) == 10
         assert cache.first(1) == 20
         assert cache.first(2) == 30
@@ -233,7 +240,9 @@ class TestFIFOCachePolicy(mixins.BaseMixin):
 
     def test_first_with_negative_n_browses_from_end(self):
         """first(-1) is an alias for last(); first(-2) is the second newest."""
-        cache = self.create_cache(4, [(10, "a"), (20, "b"), (30, "c"), (40, "d")])
+        cache = self.create_cache(
+            4, [(10, "a"), (20, "b"), (30, "c"), (40, "d")]
+        )
         assert cache.first(-1) == 40
         assert cache.first(-2) == 30
 
@@ -343,7 +352,9 @@ class TestFIFOCachePolicy(mixins.BaseMixin):
             cache.insert(i, i * 10)
 
         # Snapshot what *should* be alive: the last CACHE_SIZE keys inserted
-        expected_keys = set(range(total_insertions - CACHE_SIZE, total_insertions))
+        expected_keys = set(
+            range(total_insertions - CACHE_SIZE, total_insertions)
+        )
 
         # verify the cache is structurally sound after the rebase
         assert len(cache) == CACHE_SIZE
@@ -400,7 +411,9 @@ class TestFIFOCachePolicy(mixins.BaseMixin):
             cache.insert(i, i * 10)
 
         # Snapshot what *should* be alive: the last CACHE_SIZE keys inserted
-        expected_keys = set(range(total_insertions - CACHE_SIZE, total_insertions))
+        expected_keys = set(
+            range(total_insertions - CACHE_SIZE, total_insertions)
+        )
 
         # verify the cache is structurally sound after the rebase
         assert len(cache) == CACHE_SIZE
@@ -485,6 +498,48 @@ class TestRRCache(
         cache["c"] = 3
         cache["d"] = 4
         assert cache.random_key() in ("a", "b", "c", "d")
+
+    @staticmethod
+    def _assert_roughly_uniform(draws, keys):
+        counts = collections.Counter(draws)
+        assert set(counts) == set(keys)
+        expected = len(draws) / len(keys)
+        # ~10 standard deviations: catches a biased pick, never flakes.
+        assert all(abs(n - expected) < expected * 0.3 for n in counts.values())
+
+    def test_random_key_is_uniform(self):
+        keys = list(range(8))
+        cache = self.create_cache(8, {k: k for k in keys})
+        self._assert_roughly_uniform(
+            [cache.random_key() for _ in range(8000)], keys
+        )
+
+    def test_random_key_is_uniform_in_sparse_table(self):
+        # Many removals leave few entries in a large table (the fallback path).
+        cache = self.create_cache(0, {k: k for k in range(10_000)})
+        keys = [3, 1_234, 9_999]
+        for k in range(10_000):
+            if k not in keys:
+                del cache[k]
+        assert cache.capacity() >= 10_000
+        self._assert_roughly_uniform(
+            [cache.random_key() for _ in range(3000)], keys
+        )
+
+    def test_popitem_drains_sparse_table(self):
+        cache = self.create_cache(0, {k: k for k in range(5_000)})
+        for k in range(4_990):
+            del cache[k]
+        popped = {cache.popitem()[0] for _ in range(10)}
+        assert popped == set(range(4_990, 5_000))
+        assert len(cache) == 0
+
+    def test_eviction_keeps_cache_full(self):
+        cache = self.create_cache(1_000)
+        for k in range(10_000):
+            cache[k] = k
+            assert len(cache) == min(k + 1, 1_000)
+        assert all(cache[k] == k for k in cache)
 
 
 class TestLRUCache(
@@ -574,9 +629,12 @@ class TestLRUCachePolicy(mixins.BaseMixin):
             capture_output=True,
             text=True,
             timeout=60,
+            check=False,
         )
 
-        assert done.stdout.strip() == "ok", done.stderr or f"exit code {done.returncode}"
+        assert done.stdout.strip() == "ok", (
+            done.stderr or f"exit code {done.returncode}"
+        )
 
     def test_does_not_evict_recently_read_key(self):
         c = self.create_cache(3)
@@ -1000,6 +1058,84 @@ class TestLFUCache(
         for _ in c:
             c.least_frequently_used()
 
+    def test_popitem_after_reads_only(self):
+        """Reads between two popitem() calls must be taken into account.
+
+        Regression: get() incremented the frequency without invalidating the
+        order established by the previous popitem(), so the second popitem()
+        evicted the most frequently used key.
+        """
+        c = self.create_cache(10)
+        for k in "abcd":
+            c[k] = k
+        assert c.popitem() == ("a", "a")
+        self._hit(c, "b", 10)
+        assert c.popitem() == ("c", "c")
+        assert c.popitem() == ("d", "d")
+        assert c.popitem() == ("b", "b")
+
+    def test_popitem_agrees_with_least_frequently_used(self):
+        c = self.create_cache(10, {i: i for i in range(8)})
+        for step in range(8):
+            for k in list(c.keys())[: step % 3 + 1]:
+                self._hit(c, k, step + 1)
+            expected = c.least_frequently_used()
+            key, _ = c.popitem()
+            assert key == expected
+
+    def test_drain_after_reads_only(self):
+        c = self.create_cache(10)
+        for k in "abcde":
+            c[k] = k
+        c.popitem()  # "a"
+        self._hit(c, "b", 5)
+        self._hit(c, "c", 3)
+        assert c.drain(2) == 2
+        assert sorted(c.keys()) == ["b", "c"]
+
+    def test_replace_lowers_priority_for_eviction(self):
+        # Replacing a value resets the frequency (as before), so a hot key
+        # that was just replaced becomes the eviction candidate again.
+        c = self.create_cache(3)
+        c["hot"] = 0
+        c["warm"] = 0
+        c["cold"] = 0
+        self._hit(c, "hot", 10)
+        self._hit(c, "warm", 3)
+        self._hit(c, "cold", 2)
+        c.popitem()  # "cold" — establishes the order
+        c["hot"] = 1  # frequency reset
+        assert c.least_frequently_used() == "hot"
+        assert c.popitem()[0] == "hot"
+
+    @pytest.mark.skipif(
+        bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
+        reason="free-threaded builds invalidate iterators on replace by design",
+    )
+    def test_replace_during_iteration_yields_each_key_once(self):
+        c = self.create_cache(10, {i: i for i in range(6)})
+        self._hit(c, 0, 5)
+        self._hit(c, 3, 2)
+        seen = []
+        for k in c:
+            c[k] = (
+                "new"  # changes priorities but must not reorder the live iterator
+            )
+            seen.append(k)
+        assert sorted(seen) == list(range(6))
+
+    def test_large_cache_evicts_coldest(self):
+        n = 2000
+        c = self.create_cache(n)
+        for i in range(n):
+            c[i] = i
+        for i in range(n):
+            self._hit(c, i, 1 + (i % 7))
+        cold = {i for i in range(n) if i % 7 == 0}
+        assert c.drain(len(cold)) == len(cold)
+        assert not cold & set(c.keys())
+        assert len(c) == n - len(cold)
+
 
 class TestTTLCache(
     mixins.InitializeMixin,
@@ -1032,6 +1168,18 @@ class TestTTLCache(
             capacity=capacity,
             getsizeof=getsizeof,
         )
+
+
+def _assert_initial_entries_swept(obj: cachebox.TTLCache | cachebox.VTTLCache):
+    try:
+        # __len__ does not expire entries; only the background sweep can clear them.
+        assert len(obj) == 3
+        deadline = time.monotonic() + 5
+        while len(obj) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(obj) == 0
+    finally:
+        obj.stop_sweeper()
 
 
 class TestTTLCachePolicy(mixins.SweepIntervalMixin):
@@ -1079,6 +1227,19 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
         with pytest.raises(ValueError):
             c = self.create_cache(10, global_ttl=-1)
 
+    def test_global_ttl_too_large_never_expires(self):
+        # used to panic, which aborts the process in release builds
+        for ttl in (float("inf"), 1e20, timedelta.max):
+            c = self.create_cache(10, global_ttl=ttl)
+            c["k"] = "v"
+            assert c.get_with_expire("k")[1] > 1e9
+
+            c = pickle.loads(pickle.dumps(c))
+            assert c["k"] == "v"
+
+        c = self.create_cache(10, global_ttl=float("inf"))
+        assert c.global_ttl == float("inf")
+
     def test_iterator_len_skips_expired_item_behind_a_live_one(self):
         cache = self.create_cache(global_ttl=1)
 
@@ -1115,14 +1276,18 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
 
     def test_oldest_item_evicted_on_overflow(self):
         """When capacity is exceeded, the first inserted key must be evicted."""
-        cache = self.create_cache(3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10)
+        cache = self.create_cache(
+            3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10
+        )
         cache[4] = "d"  # triggers eviction of key 1
         assert 1 not in cache
         assert 4 in cache
 
     def test_eviction_is_strictly_insertion_ordered(self):
         """Keys evict in the exact order they were inserted, not access order."""
-        cache = self.create_cache(3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10)
+        cache = self.create_cache(
+            3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10
+        )
 
         cache[4] = "d"  # evicts 1
         cache[5] = "e"  # evicts 2
@@ -1138,7 +1303,9 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
         Unlike LRU, a cache hit must NOT push the key to the back.
         Key 1 is accessed repeatedly but must still be the first evicted.
         """
-        cache = self.create_cache(3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10)
+        cache = self.create_cache(
+            3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10
+        )
 
         _ = cache[1]
         _ = cache[1]
@@ -1152,7 +1319,9 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
         Updating the value of an existing key must NOT change its insertion
         position in the eviction queue.
         """
-        cache = self.create_cache(3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10)
+        cache = self.create_cache(
+            3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10
+        )
 
         cache[1] = "updated"  # update, not a new insertion
         cache[4] = "d"  # must still evict key 1
@@ -1162,10 +1331,29 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
 
     def test_popitem_removes_oldest(self):
         """popitem() must always remove and return the oldest inserted entry."""
-        cache = self.create_cache(3, [(10, "x"), (20, "y"), (30, "z")], global_ttl=10)
+        cache = self.create_cache(
+            3, [(10, "x"), (20, "y"), (30, "z")], global_ttl=10
+        )
         key, value = cache.popitem()
         assert key == 10
         assert value == "x"
+
+    def test_popitem_expire_keys(self):
+        """popitem() must always expire all expired keys, and return the oldest *alive* inserted entry."""
+        cache = self.create_cache(5, global_ttl=0.5)
+
+        cache.insert(1, "a")
+        cache.insert(2, "b")
+
+        time.sleep(0.5)
+
+        cache.insert(3, "c")
+        cache.insert(4, "d")
+        cache.insert(5, "e")
+
+        key, value = cache.popitem()
+        assert key == 3
+        assert value == "c"
 
     def test_popitem_successive_calls_follow_fifo(self):
         """Successive popitem() calls must yield keys in insertion order."""
@@ -1176,7 +1364,9 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
 
     def test_drain_removes_n_oldest(self):
         """drain(n) must remove exactly n items, oldest-first."""
-        cache = self.create_cache(5, [(i, str(i)) for i in range(1, 6)], global_ttl=10)
+        cache = self.create_cache(
+            5, [(i, str(i)) for i in range(1, 6)], global_ttl=10
+        )
         removed = cache.drain(3)
         assert removed == 3
         assert 1 not in cache
@@ -1186,11 +1376,15 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
         assert 5 in cache
 
     def test_first_returns_oldest_key(self):
-        cache = self.create_cache(3, [(7, "a"), (8, "b"), (9, "c")], global_ttl=10)
+        cache = self.create_cache(
+            3, [(7, "a"), (8, "b"), (9, "c")], global_ttl=10
+        )
         assert cache.first() == 7
 
     def test_last_returns_newest_key(self):
-        cache = self.create_cache(3, [(7, "a"), (8, "b"), (9, "c")], global_ttl=10)
+        cache = self.create_cache(
+            3, [(7, "a"), (8, "b"), (9, "c")], global_ttl=10
+        )
         assert cache.last() == 9
 
     def test_first_with_positive_n_browses_in_insertion_order(self):
@@ -1213,12 +1407,16 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
 
     def test_first_after_eviction_reflects_new_head(self):
         """After an eviction, first() must return the new oldest key."""
-        cache = self.create_cache(3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10)
+        cache = self.create_cache(
+            3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10
+        )
         cache[4] = "d"  # evicts key 1
         assert cache.first() == 2
 
     def test_last_after_insertion_reflects_new_tail(self):
-        cache = self.create_cache(3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10)
+        cache = self.create_cache(
+            3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10
+        )
         cache[4] = "d"
         assert cache.last() == 4
 
@@ -1263,7 +1461,9 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
         Re-inserting a previously evicted key must treat it as a brand-new
         entry positioned at the back of the queue.
         """
-        cache = self.create_cache(3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10)
+        cache = self.create_cache(
+            3, [(1, "a"), (2, "b"), (3, "c")], global_ttl=10
+        )
         cache[4] = "d"  # evicts 1
         cache[1] = "re"  # re-insert 1 — should now be at the tail
         cache[5] = "e"  # must evict 2 (now the oldest), not 1
@@ -1317,7 +1517,9 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
             cache.insert(i, i * 10)
 
         # Snapshot what *should* be alive: the last CACHE_SIZE keys inserted
-        expected_keys = set(range(total_insertions - CACHE_SIZE, total_insertions))
+        expected_keys = set(
+            range(total_insertions - CACHE_SIZE, total_insertions)
+        )
 
         # verify the cache is structurally sound after the rebase
         assert len(cache) == CACHE_SIZE
@@ -1374,7 +1576,9 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
             cache.insert(i, i * 10)
 
         # Snapshot what *should* be alive: the last CACHE_SIZE keys inserted
-        expected_keys = set(range(total_insertions - CACHE_SIZE, total_insertions))
+        expected_keys = set(
+            range(total_insertions - CACHE_SIZE, total_insertions)
+        )
 
         # verify the cache is structurally sound after the rebase
         assert len(cache) == CACHE_SIZE
@@ -1457,7 +1661,7 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
         time.sleep(0.1)
         value, dur = obj.get_with_expire(1)
         assert 1 == value
-        assert 10 > dur > 9, "10 > dur > 9 failed [dur: %f]" % dur
+        assert 10 > dur > 9, f"10 > dur > 9 failed [dur: {dur}]"
 
         value, dur = obj.get_with_expire("no-exists")
         assert value is None
@@ -1474,7 +1678,7 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
         time.sleep(0.1)
         value, dur = obj.pop_with_expire(1)
         assert 1 == value
-        assert 10 > dur > 9, "10 > dur > 9 failed [dur: %f]" % dur
+        assert 10 > dur > 9, f"10 > dur > 9 failed [dur: {dur}]"
 
         value, dur = obj.pop_with_expire("no-exists", None)
         assert value is None
@@ -1492,11 +1696,11 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
         time.sleep(0.1)
         key, value, dur = obj.popitem_with_expire()
         assert (1, 1) == (key, value)
-        assert 10 > dur > 9, "10 > dur > 9 failed [dur: %f]" % dur
+        assert 10 > dur > 9, f"10 > dur > 9 failed [dur: {dur}]"
 
         key, value, dur = obj.popitem_with_expire()
         assert (2, 2) == (key, value)
-        assert 10 > dur > 9, "10 > dur > 9 failed [dur: %f]" % dur
+        assert 10 > dur > 9, f"10 > dur > 9 failed [dur: {dur}]"
 
         with pytest.raises(KeyError):
             obj.popitem_with_expire()
@@ -1513,15 +1717,7 @@ class TestTTLCachePolicy(mixins.SweepIntervalMixin):
     def test_sweep_interval(self):
         # Expire before the first sweep, rather than at the same clock boundary.
         obj = cachebox.TTLCache(10, 1, {1: 1, 2: 2, 3: 3}, sweep_interval=3)
-        try:
-            # __len__ does not expire entries; only the background sweep can clear them.
-            assert len(obj) == 3
-            deadline = time.monotonic() + 5
-            while len(obj) and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert len(obj) == 0
-        finally:
-            obj.stop_sweeper()
+        _assert_initial_entries_swept(obj)
 
 
 class TestVTTLCache(
@@ -1639,6 +1835,16 @@ class TestVTTLCachePolicy(mixins.SweepIntervalMixin):
         time.sleep(0.15)
         assert "k" not in c
 
+    def test_ttl_too_large_never_expires(self):
+        # used to panic, which aborts the process in release builds
+        c = self.create_cache()
+        for ttl in (float("inf"), 1e20, timedelta.max):
+            c.insert("k", "v", ttl=ttl)
+            assert c.get_with_expire("k")[1] > 1e9
+
+        c = pickle.loads(pickle.dumps(c))
+        assert c["k"] == "v"
+
     def test_ttl_as_datetime(self):
         c = self.create_cache()
         expiry = datetime.now() + timedelta(milliseconds=100)
@@ -1649,7 +1855,7 @@ class TestVTTLCachePolicy(mixins.SweepIntervalMixin):
 
     def test_datetime_in_the_past_expires_immediately(self):
         c = self.create_cache()
-        past = datetime.now() - timedelta(seconds=1)
+        past = datetime.now(tz=timezone.utc) - timedelta(seconds=1)
         c.insert("k", "v", ttl=past)
         assert "k" not in c
 
@@ -1773,6 +1979,42 @@ class TestVTTLCachePolicy(mixins.SweepIntervalMixin):
         with pytest.raises(KeyError):
             c.popitem()
 
+    def test_popitem_expire_keys(self):
+        """popitem() must always expire all expired keys, and return the soonest expiring *alive* inserted entry."""
+        cache = self.create_cache(5)
+
+        cache.insert(1, "a", ttl=0.5)
+        cache.insert(2, "b", ttl=2)
+        cache.insert(3, "c", ttl=None)
+        cache.insert(4, "d", ttl=0.1)
+        cache.insert(5, "e", ttl=3)
+
+        time.sleep(0.5)
+
+        key, value = cache.popitem()
+        assert key == 2
+        assert value == "b"
+
+    def test_popitem_follows_expiry_after_ttl_changes(self):
+        c = cachebox.VTTLCache(10)
+        c.insert("a", 1, ttl=100)
+        c.insert("b", 2, ttl=200)
+        c.insert("c", 3, ttl=300)
+        assert c.popitem()[0] == "a"  # establishes the order
+        c.insert("c", 3, ttl=50)  # moved to the front
+        c.insert("b", 2, ttl=None)  # moved to the back
+        c.insert("d", 4, ttl=150)
+        assert [c.popitem()[0] for _ in range(3)] == ["c", "d", "b"]
+
+    def test_entries_without_ttl_evicted_in_insertion_order(self):
+        c = cachebox.VTTLCache(3)
+        c.insert("x", 1, ttl=None)
+        c.insert("y", 2, ttl=None)
+        c.insert("z", 3, ttl=None)
+        c.insert("w", 4, ttl=None)  # evicts the oldest permanent entry
+        assert sorted(c.keys()) == ["w", "y", "z"]
+        assert [c.popitem()[0] for _ in range(3)] == ["y", "z", "w"]
+
     def test_expire_removes_stale_items(self):
         c = self.create_cache()
         c.insert("stale", "s", ttl=0.1)
@@ -1850,14 +2092,14 @@ class TestVTTLCachePolicy(mixins.SweepIntervalMixin):
         value, dur = obj.get_with_expire(1)
         assert 1 == value
         assert isinstance(dur, float) and 10 > dur > 9, (
-            "10 > dur > 9 failed [dur: %f]" % dur
+            f"10 > dur > 9 failed [dur: {dur}]"
         )
 
         obj.insert(1, 1, None)
         time.sleep(0.1)
         value, dur = obj.get_with_expire(1)
         assert 1 == value
-        assert dur is None, "dur is None failed [dur: {}]".format(dur)
+        assert dur is None, f"dur is None failed [dur: {dur}]"
 
         value, dur = obj.get_with_expire("no-exists")
         assert value is None
@@ -1875,14 +2117,14 @@ class TestVTTLCachePolicy(mixins.SweepIntervalMixin):
         value, dur = obj.pop_with_expire(1)
         assert 1 == value
         assert isinstance(dur, float) and 10 > dur > 9, (
-            "10 > dur > 9 failed [dur: %f]" % dur
+            f"10 > dur > 9 failed [dur: {dur}]"
         )
 
         obj.insert(1, 1, None)
         time.sleep(0.1)
         value, dur = obj.pop_with_expire(1)
         assert 1 == value
-        assert dur is None, "dur is None failed [dur: {}]".format(dur)
+        assert dur is None, f"dur is None failed [dur: {dur}]"
 
         value, dur = obj.pop_with_expire("no-exists", None)
         assert value is None
@@ -1901,13 +2143,13 @@ class TestVTTLCachePolicy(mixins.SweepIntervalMixin):
         key, value, dur = obj.popitem_with_expire()
         assert (1, 1) == (key, value)
         assert isinstance(dur, float) and 10 > dur > 9, (
-            "10 > dur > 9 failed [dur: %f]" % dur
+            f"10 > dur > 9 failed [dur: {dur}]"
         )
 
         key, value, dur = obj.popitem_with_expire()
         assert (2, 2) == (key, value)
         assert isinstance(dur, float) and 20 > dur > 19, (
-            "20 > dur > 19 failed [dur: %f]" % dur
+            f"20 > dur > 19 failed [dur: {dur}]"
         )
 
         with pytest.raises(KeyError):
@@ -1923,9 +2165,17 @@ class TestVTTLCachePolicy(mixins.SweepIntervalMixin):
             assert isinstance(ttl, float)
 
     def test_sweep_interval(self):
-        obj = cachebox.VTTLCache(10, {1: 1, 2: 2, 3: 3}, 3, sweep_interval=3)
+        # Expire before the first sweep, rather than at the same clock boundary.
+        obj = cachebox.VTTLCache(10, {1: 1, 2: 2, 3: 3}, 1, sweep_interval=3)
+        _assert_initial_entries_swept(obj)
 
-        # __len__ doesn't call expire itself
-        assert len(obj) == 3
-        time.sleep(3.5)
-        assert len(obj) == 0
+
+def test_onceinit_doesnt_panic(cache_cls: type[cachebox.BaseCacheImpl]):
+    class Child(cache_cls):
+        def __init__(self) -> None:
+            pass
+
+    c = Child()
+
+    with pytest.raises(RuntimeError, match="not"):
+        c.is_full()

@@ -109,68 +109,72 @@ impl PyRRCache {
             }
         };
 
-        self.0.set(wrapped);
+        self.0.set(wrapped)?;
         extend_result
     }
 
     #[getter]
     #[inline]
-    fn maxsize(&self) -> usize {
-        let inner = self.0.get();
-        inner.shared().maxsize()
+    fn maxsize(&self) -> pyo3::PyResult<usize> {
+        let inner = self.0.get()?;
+        Ok(inner.shared().maxsize())
     }
 
     #[inline]
-    fn current_size(&self) -> usize {
-        let inner = self.0.get();
-        inner.policy().current_size()
+    fn current_size(&self, py: pyo3::Python) -> pyo3::PyResult<usize> {
+        let inner = self.0.get()?;
+        Ok(inner.policy(py).current_size())
     }
 
     #[inline]
-    fn remaining_size(&self) -> usize {
-        let inner = self.0.get();
-        inner.remaining_size()
+    fn remaining_size(&self, py: pyo3::Python) -> pyo3::PyResult<usize> {
+        let inner = self.0.get()?;
+        Ok(inner.remaining_size(py))
     }
 
     #[getter]
     #[inline]
-    fn getsizeof(&self, py: pyo3::Python) -> Option<alias::PyObject> {
-        let inner = self.0.get();
-        inner.shared().getsizeof().clone_ref(py).into()
+    fn getsizeof(&self, py: pyo3::Python) -> pyo3::PyResult<Option<alias::PyObject>> {
+        let inner = self.0.get()?;
+        Ok(inner.shared().getsizeof().clone_ref(py).into())
     }
 
     /// Returns the number of elements the map can hold without reallocating.
     #[inline]
-    fn capacity(&self) -> usize {
-        let inner = self.0.get();
-        let policy = inner.policy();
+    fn capacity(&self, py: pyo3::Python) -> pyo3::PyResult<usize> {
+        let inner = self.0.get()?;
+        let policy = inner.policy(py);
 
-        policy.table().capacity()
+        Ok(policy.table().capacity())
     }
 
     /// Returns the number of entries currently in the cache.
     #[inline]
-    fn __len__(&self) -> usize {
-        let inner = self.0.get();
-        let policy = inner.policy();
+    fn __len__(&self, py: pyo3::Python) -> pyo3::PyResult<usize> {
+        let inner = self.0.get()?;
+        let policy = inner.policy(py);
 
-        policy.table().len()
+        Ok(policy.table().len())
     }
 
     #[inline]
-    fn __sizeof__(&self) -> usize {
+    fn __sizeof__(&self, py: pyo3::Python) -> usize {
         const FIXED_SIZE: usize = size_of::<Wrapped<rrpolicy::RRPolicy>>();
 
-        let inner = self.0.get();
-        let policy = inner.policy();
+        let Ok(inner) = self.0.get() else {
+            return FIXED_SIZE;
+        };
+        let policy = inner.policy(py);
 
         FIXED_SIZE + policy.table().capacity() * size_of::<rrpolicy::Handle>()
     }
 
     #[inline]
-    fn __bool__(&self) -> bool {
-        let inner = self.0.get();
-        let policy = inner.policy();
+    fn __bool__(&self, py: pyo3::Python) -> bool {
+        let Ok(inner) = self.0.get() else {
+            return false;
+        };
+        let policy = inner.policy(py);
 
         !policy.table().is_empty()
     }
@@ -184,27 +188,27 @@ impl PyRRCache {
     #[inline]
     fn contains(&self, py: pyo3::Python, key: alias::PyObject) -> pyo3::PyResult<bool> {
         let key = utils::PrecomputedHashObject::new(py, key)?;
-        let inner = self.0.get();
+        let inner = self.0.get()?;
         inner.contains(py, &key)
     }
 
     /// Returns `True` if cache is empty.
     #[inline]
-    fn is_empty(&self) -> bool {
-        let inner = self.0.get();
-        let policy = inner.policy();
+    fn is_empty(&self, py: pyo3::Python) -> pyo3::PyResult<bool> {
+        let inner = self.0.get()?;
+        let policy = inner.policy(py);
 
-        policy.table().is_empty()
+        Ok(policy.table().is_empty())
     }
 
     /// Returns `True` when the cumulative size has reached the maxsize limit.
     #[inline]
-    fn is_full(&self) -> bool {
-        let inner = self.0.get();
+    fn is_full(&self, py: pyo3::Python) -> pyo3::PyResult<bool> {
+        let inner = self.0.get()?;
         let shared = inner.shared();
-        let policy = inner.policy();
+        let policy = inner.policy(py);
 
-        policy.current_size() >= shared.maxsize()
+        Ok(policy.current_size() >= shared.maxsize())
     }
 
     /// Equals to `self[key] = value`, but returns a value:
@@ -221,7 +225,7 @@ impl PyRRCache {
         key: alias::PyObject,
         value: alias::PyObject,
     ) -> pyo3::PyResult<Option<alias::PyObject>> {
-        let inner = self.0.get();
+        let inner = self.0.get()?;
         let handle = rrpolicy::Handle::new(py, inner.shared().getsizeof(), key, value)?;
 
         let old_handle = inner.insert(py, handle)?.map(|x| x.into_value());
@@ -238,7 +242,7 @@ impl PyRRCache {
             return Ok(());
         }
 
-        let inner = slf.0.get();
+        let inner = slf.0.get()?;
         let getsizeof = inner.shared().getsizeof().clone_ref(py);
 
         inner.extend(
@@ -280,8 +284,8 @@ impl PyRRCache {
     ) -> pyo3::PyResult<alias::PyObject> {
         let key = utils::PrecomputedHashObject::new(py, key)?;
 
-        let inner = self.0.get();
-        let mut policy = inner.policy();
+        let inner = self.0.get()?;
+        let mut policy = inner.policy(py);
 
         if let Some(x) = policy.get(py, &key, inner.shared())? {
             return Ok(x.value().clone_ref(py));
@@ -291,7 +295,7 @@ impl PyRRCache {
             utils::OptionalArgument::Defined(x) => Ok(x),
             utils::OptionalArgument::Undefined => unsafe {
                 // SAFETY: None is immortal, so reference counting has no meaning
-                Ok(pyo3::Bound::from_owned_ptr(py, pyo3::ffi::Py_None()).unbind())
+                Ok(pyo3::Bound::from_borrowed_ptr(py, pyo3::ffi::Py_None()).unbind())
             },
         }
     }
@@ -303,8 +307,8 @@ impl PyRRCache {
     ) -> pyo3::PyResult<alias::PyObject> {
         let key = utils::PrecomputedHashObject::new(py, key)?;
 
-        let inner = self.0.get();
-        let mut policy = inner.policy();
+        let inner = self.0.get()?;
+        let mut policy = inner.policy(py);
 
         match policy.get(py, &key, inner.shared())? {
             Some(x) => Ok(x.value().clone_ref(py)),
@@ -334,9 +338,9 @@ impl PyRRCache {
         // 3. Else -> insert default -> return default
         let key = utils::PrecomputedHashObject::new(py, key)?;
 
-        let inner = self.0.get();
+        let inner = self.0.get()?;
         let shared = inner.shared();
-        let mut policy = inner.policy();
+        let mut policy = inner.policy(py);
 
         if let Some(x) = policy.get(py, &key, inner.shared())? {
             return Ok(x.value().clone_ref(py));
@@ -346,7 +350,7 @@ impl PyRRCache {
             utils::OptionalArgument::Defined(x) => x,
             utils::OptionalArgument::Undefined => unsafe {
                 // SAFETY: None is immortal, so reference counting has no meaning
-                pyo3::Bound::from_owned_ptr(py, pyo3::ffi::Py_None()).unbind()
+                pyo3::Bound::from_borrowed_ptr(py, pyo3::ffi::Py_None()).unbind()
             },
         };
 
@@ -356,7 +360,8 @@ impl PyRRCache {
             key,
             default_object.clone_ref(py),
         )?;
-        inner.insert_no_lock(&mut policy, py, handle)?;
+        let _evicted = inner.insert_no_lock(&mut policy, py, handle)?;
+        drop(policy);
         Ok(default_object)
     }
 
@@ -381,11 +386,11 @@ impl PyRRCache {
         // 3. Else -> call factory -> insert returned value -> return it
         let key = utils::PrecomputedHashObject::new(py, key)?;
 
-        let inner = self.0.get();
+        let inner = self.0.get()?;
         let shared = inner.shared();
 
         {
-            let mut policy = inner.policy();
+            let mut policy = inner.policy(py);
 
             if let Some(x) = policy.get(py, &key, inner.shared())? {
                 return Ok(x.value().clone_ref(py));
@@ -395,7 +400,7 @@ impl PyRRCache {
         // `factory` is Python code: a GC pass inside it would deadlock on `__traverse__`
         let default_object = factory.call0(py)?;
 
-        let mut policy = inner.policy();
+        let mut policy = inner.policy(py);
 
         if let Some(x) = policy.get(py, &key, inner.shared())? {
             return Ok(x.value().clone_ref(py));
@@ -407,7 +412,8 @@ impl PyRRCache {
             key,
             default_object.clone_ref(py),
         )?;
-        inner.insert_no_lock(&mut policy, py, handle)?;
+        let _evicted = inner.insert_no_lock(&mut policy, py, handle)?;
+        drop(policy);
         Ok(default_object)
     }
 
@@ -423,7 +429,7 @@ impl PyRRCache {
     ) -> pyo3::PyResult<alias::PyObject> {
         let key = utils::PrecomputedHashObject::new(py, key)?;
 
-        let inner = self.0.get();
+        let inner = self.0.get()?;
 
         if let Some(x) = inner.remove(py, &key)? {
             return Ok(x.into_value());
@@ -441,7 +447,7 @@ impl PyRRCache {
     fn __delitem__(&self, py: pyo3::Python, key: alias::PyObject) -> pyo3::PyResult<()> {
         let key = utils::PrecomputedHashObject::new(py, key)?;
 
-        let inner = self.0.get();
+        let inner = self.0.get()?;
         match inner.remove(py, &key)? {
             Some(_) => Ok(()),
             None => Err(new_py_error!(
@@ -454,9 +460,9 @@ impl PyRRCache {
     /// Remove and return a (key, value) pair as a 2-tuple.
     ///
     /// NOTE: `Cache` always raises `NotImplementedError` because has neither policy nor algorithm to evict items.
-    fn popitem(&self) -> pyo3::PyResult<(alias::PyObject, alias::PyObject)> {
-        let inner = self.0.get();
-        let mut policy = inner.policy();
+    fn popitem(&self, py: pyo3::Python) -> pyo3::PyResult<(alias::PyObject, alias::PyObject)> {
+        let inner = self.0.get()?;
+        let mut policy = inner.policy(py);
 
         let handle = policy.evict(inner.shared())?;
         drop(policy);
@@ -472,30 +478,32 @@ impl PyRRCache {
         py: pyo3::Python,
         n: pyo3::ffi::Py_ssize_t,
     ) -> pyo3::PyResult<pyo3::ffi::Py_ssize_t> {
-        let inner = self.0.get();
+        let inner = self.0.get()?;
         inner.drain(py, n)
     }
 
     /// Shrinks the internal allocation as close to the current length as possible.
     #[inline]
-    fn shrink_to_fit(&self) {
-        let inner = self.0.get();
-        let mut policy = inner.policy();
+    fn shrink_to_fit(&self, py: pyo3::Python) -> pyo3::PyResult<()> {
+        let inner = self.0.get()?;
+        let mut policy = inner.policy(py);
         policy.shrink_to_fit(inner.shared());
+        Ok(())
     }
 
     /// Removes all entries from the table and resets the cumulative size to zero.
     #[pyo3(signature=(*, reuse=false))]
-    fn clear(&self, reuse: bool) {
-        let inner = self.0.get();
+    fn clear(&self, py: pyo3::Python, reuse: bool) -> pyo3::PyResult<()> {
+        let inner = self.0.get()?;
         let shared = inner.shared();
-        let mut policy = inner.policy();
+        let mut policy = inner.policy(py);
 
         policy.clear(shared);
 
         if !reuse {
             policy.shrink_to_fit(shared);
         }
+        Ok(())
     }
 
     fn __eq__(
@@ -507,11 +515,10 @@ impl PyRRCache {
             return Ok(true);
         }
 
-        let self_inner = slf.0.get();
-        let other_inner = other.0.get();
+        let self_inner = slf.0.get()?;
+        let other_inner = other.0.get()?;
 
-        let self_policy = self_inner.policy();
-        let other_policy = other_inner.policy();
+        let (self_policy, other_policy) = self_inner.policy_ordered_pair(other_inner, py);
 
         self_policy.py_eq(
             py,
@@ -530,11 +537,10 @@ impl PyRRCache {
             return Ok(false);
         }
 
-        let self_inner = slf.0.get();
-        let other_inner = other.0.get();
+        let self_inner = slf.0.get()?;
+        let other_inner = other.0.get()?;
 
-        let self_policy = self_inner.policy();
-        let other_policy = other_inner.policy();
+        let (self_policy, other_policy) = self_inner.policy_ordered_pair(other_inner, py);
 
         self_policy
             .py_eq(
@@ -547,46 +553,43 @@ impl PyRRCache {
     }
 
     fn items(slf: pyo3::Bound<'_, Self>) -> pyo3::PyResult<pyo3::Py<PyRRCacheItems>> {
-        let inner = slf.get().0.get();
-        let gv = inner.shared().generation_version().clone();
-        let initial_gv = gv.get();
+        let inner = slf.get().0.get()?;
+
+        let policy = inner.policy(slf.py());
 
         // SAFETY: We cannot use lifetimes here, but we're tracking changes using [`GenerationVersion`]
         let result = PyRRCacheItems {
-            cache: slf.as_any().clone().unbind(),
-            iter: parking_lot::Mutex::new(unsafe { inner.policy().table().iter() }),
-            gv,
-            initial_gv,
+            cache: slf.clone().unbind(),
+            iter: parking_lot::Mutex::new(unsafe { policy.table().iter() }),
+            initial_gv: inner.shared().generation_version().get(),
         };
         pyo3::Py::new(slf.py(), result)
     }
 
     fn values(slf: pyo3::Bound<'_, Self>) -> pyo3::PyResult<pyo3::Py<PyRRCacheValues>> {
-        let inner = slf.get().0.get();
-        let gv = inner.shared().generation_version().clone();
-        let initial_gv = gv.get();
+        let inner = slf.get().0.get()?;
+
+        let policy = inner.policy(slf.py());
 
         // SAFETY: We cannot use lifetimes here, but we're tracking changes using [`GenerationVersion`]
         let result = PyRRCacheValues {
-            cache: slf.as_any().clone().unbind(),
-            iter: parking_lot::Mutex::new(unsafe { inner.policy().table().iter() }),
-            gv,
-            initial_gv,
+            cache: slf.clone().unbind(),
+            iter: parking_lot::Mutex::new(unsafe { policy.table().iter() }),
+            initial_gv: inner.shared().generation_version().get(),
         };
         pyo3::Py::new(slf.py(), result)
     }
 
     fn keys(slf: pyo3::Bound<'_, Self>) -> pyo3::PyResult<pyo3::Py<PyRRCacheKeys>> {
-        let inner = slf.get().0.get();
-        let gv = inner.shared().generation_version().clone();
-        let initial_gv = gv.get();
+        let inner = slf.get().0.get()?;
+
+        let policy = inner.policy(slf.py());
 
         // SAFETY: We cannot use lifetimes here, but we're tracking changes using [`GenerationVersion`]
         let result = PyRRCacheKeys {
-            cache: slf.as_any().clone().unbind(),
-            iter: parking_lot::Mutex::new(unsafe { inner.policy().table().iter() }),
-            gv,
-            initial_gv,
+            cache: slf.clone().unbind(),
+            iter: parking_lot::Mutex::new(unsafe { policy.table().iter() }),
+            initial_gv: inner.shared().generation_version().get(),
         };
         pyo3::Py::new(slf.py(), result)
     }
@@ -597,7 +600,7 @@ impl PyRRCache {
     }
 
     fn copy(&self, py: pyo3::Python) -> pyo3::PyResult<pyo3::Py<Self>> {
-        let inner = self.0.get();
+        let inner = self.0.get()?;
         let cloned = inner.clone_ref(py);
         let result = Self(onceinit::OnceInit::new(cloned));
 
@@ -610,20 +613,20 @@ impl PyRRCache {
     }
 
     fn __getstate__(&self, py: pyo3::Python) -> pyo3::PyResult<alias::PyObject> {
-        let inner = self.0.get();
+        let inner = self.0.get()?;
         inner.build_pickle(py).map(|x| x.into())
     }
 
     fn __setstate__(&self, py: pyo3::Python, state: alias::PyObject) -> pyo3::PyResult<()> {
         let wrapped = Wrapped::from_pickle(py, state)?;
-        self.0.set(wrapped);
+        self.0.set(wrapped)?;
         Ok(())
     }
 
-    fn __repr__(slf: pyo3::PyRef<'_, Self>, py: pyo3::Python) -> String {
-        let inner = slf.0.get();
+    fn __repr__(slf: pyo3::PyRef<'_, Self>) -> pyo3::PyResult<String> {
+        let inner = slf.0.get()?;
         let shared = inner.shared();
-        let policy = inner.policy();
+        let policy = inner.policy(slf.py());
 
         let iter = unsafe {
             policy
@@ -633,44 +636,37 @@ impl PyRRCache {
                 .map(|handle| {
                     (
                         // Without using `.bind` it returns something like `Py(addr)`
-                        handle.key().as_ref().bind(py),
-                        handle.value().bind(py),
+                        handle.key().as_ref().bind(slf.py()),
+                        handle.value().bind(slf.py()),
                     )
                 })
         };
 
-        let items = utils::items_to_str(iter, policy.table().len()).unwrap();
-        format!(
-            "{}[maxsize={}]({})",
-            unsafe { utils::get_type_name(py, slf.as_ptr()) },
-            shared.maxsize(),
-            items
-        )
+        let length = policy.table().len();
+        let items = utils::printed_items(iter, length);
+        drop(policy);
+
+        unsafe { utils::cache_repr(slf.py(), slf.as_ptr(), shared.maxsize(), items, length) }
     }
 
     #[inline]
     fn random_key(&self, py: pyo3::Python) -> pyo3::PyResult<alias::PyObject> {
-        let inner = self.0.get();
-        let policy = inner.policy();
+        let inner = self.0.get()?;
+        let policy = inner.policy(py);
 
-        if policy.table().is_empty() {
-            Err(new_py_error!(PyKeyError, "cache is empty"))
-        } else {
-            let nth = fastrand::usize(0..policy.table().len());
+        let bucket = policy
+            .random_bucket()
+            .ok_or_else(|| new_py_error!(PyKeyError, "cache is empty"))?;
 
-            let bucket = unsafe { policy.table().iter().nth(nth).unwrap_unchecked() };
-
-            let handle = unsafe { bucket.as_ref() };
-            Ok(handle.key().clone_ref(py).into())
-        }
+        let handle = unsafe { bucket.as_ref() };
+        Ok(handle.key().clone_ref(py).into())
     }
 
     fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
-        if !self.0.is_initialized() {
+        let Ok(inner) = self.0.get() else {
+            // object is not initialized, so there's nothing for visit
             return Ok(());
-        }
-
-        let inner = self.0.get();
+        };
         let Some(policy) = inner.try_policy() else {
             return Ok(());
         };
@@ -684,13 +680,12 @@ impl PyRRCache {
         Ok(())
     }
 
-    fn __clear__(&self) {
-        if !self.0.is_initialized() {
+    fn __clear__(&self, py: pyo3::Python) {
+        let Ok(inner) = self.0.get() else {
+            // object is not initialized, so there's nothing to clear
             return;
-        }
-
-        let inner = self.0.get();
-        let mut policy = inner.policy();
+        };
+        let mut policy = inner.policy(py);
         policy.clear(inner.shared());
     }
 }
@@ -706,14 +701,13 @@ macro_rules! implement_iterator {
         $(
             implement_pyclass! {
                 [generic, frozen] $name as $pyname {
-                    cache: pyo3::Py<pyo3::PyAny>,
+                    cache: pyo3::Py<PyRRCache>,
                     initial_gv: u32,
-                    gv: utils::GenerationVersion,
                     iter: parking_lot::Mutex<crate::hashbrown::raw::RawIter<rrpolicy::Handle>>,
                 }
             }
 
-            implement_view_guard!($name);
+            implement_view_guard!($name, rrpolicy::RRPolicy);
 
             #[pyo3::pymethods]
             impl $name {
@@ -726,14 +720,14 @@ macro_rules! implement_iterator {
                     visit.call(&self.cache)
                 }
 
-                fn __next__(slf: pyo3::PyRef<'_, Self>) -> pyo3::PyResult<$rt_type> {
-                    slf.check_generation()?;
+                fn __next__(&self, py: pyo3::Python) -> pyo3::PyResult<$rt_type> {
+                    let _policy = self.lock_and_check(py)?;
 
-                    let mut iter = slf.iter.lock();
+                    let mut iter = pyo3::sync::MutexExt::lock_py_attached(&self.iter, py);
 
                     match iter.next() {
                         Some(x) => {
-                            let $py = slf.py();
+                            let $py = py;
                             let $handle = unsafe { x.as_ref() };
                             Ok($init)
                         }
@@ -742,10 +736,11 @@ macro_rules! implement_iterator {
                 }
 
                 /// Returns how many items are left to yield.
-                fn __len__(slf: pyo3::PyRef<'_, Self>) -> pyo3::PyResult<usize> {
-                    slf.check_generation()?;
+                fn __len__(&self, py: pyo3::Python) -> pyo3::PyResult<usize> {
+                    let _policy = self.lock_and_check(py)?;
 
-                    Ok(slf.iter.lock().len())
+                    let iter = pyo3::sync::MutexExt::lock_py_attached(&self.iter, py);
+                    Ok(iter.len())
                 }
             }
         )+
