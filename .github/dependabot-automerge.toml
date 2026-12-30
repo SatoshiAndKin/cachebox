@@ -1,0 +1,2 @@
+required_test_checks = ["Required CI"]
+test_workflows = [".github/workflows/python-test.yml"]
